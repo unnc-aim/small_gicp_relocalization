@@ -46,6 +46,8 @@ private:
   void performRegistration();
   void publishTransform();
   void initialPoseCallback(const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg);
+  void applyConfiguredInitialPose();
+  bool applyMapToOdomFromRobotPose(const Eigen::Isometry3d & map_to_robot_base);
 
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr pcd_sub_;
   rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr initial_pose_sub_;
@@ -56,6 +58,10 @@ private:
   float registered_leaf_size_;
   float max_dist_sq_;
   std::vector<double> init_pose_;
+  double initial_pose_x_;
+  double initial_pose_y_;
+  double initial_pose_yaw_;
+  bool configured_initial_pose_applied_;
 
   std::string map_frame_;
   std::string odom_frame_;
@@ -83,6 +89,7 @@ private:
 
   rclcpp::TimerBase::SharedPtr transform_timer_;
   rclcpp::TimerBase::SharedPtr register_timer_;
+  rclcpp::TimerBase::SharedPtr initial_pose_timer_;
 
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::unique_ptr<tf2_ros::TransformListener> tf_listener_;

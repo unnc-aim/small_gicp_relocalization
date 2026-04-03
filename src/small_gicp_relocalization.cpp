@@ -26,7 +26,11 @@ namespace small_gicp_relocalization
 SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptions & options)
 : Node("small_gicp_relocalization", options),
   result_t_(Eigen::Isometry3d::Identity()),
-  previous_result_t_(Eigen::Isometry3d::Identity())
+  previous_result_t_(Eigen::Isometry3d::Identity()),
+  initial_pose_x_(0.0),
+  initial_pose_y_(0.0),
+  initial_pose_yaw_(0.0),
+  configured_initial_pose_applied_(false)
 {
   this->declare_parameter("num_threads", 4);
   this->declare_parameter("num_neighbors", 20);
@@ -56,11 +60,18 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->get_parameter("init_pose", init_pose_);
   this->get_parameter("input_cloud_topic", input_cloud_topic_);
 
+  this->declare_parameter("initial_pose_x", init_pose_.size() > 0 ? init_pose_[0] : 0.0);
+  this->declare_parameter("initial_pose_y", init_pose_.size() > 1 ? init_pose_[1] : 0.0);
+  this->declare_parameter("initial_pose_yaw", init_pose_.size() > 5 ? init_pose_[5] : 0.0);
+  this->get_parameter("initial_pose_x", initial_pose_x_);
+  this->get_parameter("initial_pose_y", initial_pose_y_);
+  this->get_parameter("initial_pose_yaw", initial_pose_yaw_);
+
   // [x, y, z, roll, pitch, yaw] - init_pose parameters
   if (!init_pose_.empty() && init_pose_.size() >= 6) {
-    result_t_.translation() << init_pose_[0], init_pose_[1], init_pose_[2];
+    result_t_.translation() << initial_pose_x_, initial_pose_y_, init_pose_[2];
     result_t_.linear() =
-      Eigen::AngleAxisd(init_pose_[5], Eigen::Vector3d::UnitZ()) *
+      Eigen::AngleAxisd(initial_pose_yaw_, Eigen::Vector3d::UnitZ()) *
       Eigen::AngleAxisd(init_pose_[4], Eigen::Vector3d::UnitY()) *
       Eigen::AngleAxisd(init_pose_[3], Eigen::Vector3d::UnitX()).toRotationMatrix();
   }
@@ -104,6 +115,10 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   transform_timer_ = this->create_wall_timer(
     std::chrono::milliseconds(50),  // 20 Hz
     std::bind(&SmallGicpRelocalizationNode::publishTransform, this));
+
+  initial_pose_timer_ = this->create_wall_timer(
+    std::chrono::milliseconds(200),
+    std::bind(&SmallGicpRelocalizationNode::applyConfiguredInitialPose, this));
 }
 
 void SmallGicpRelocalizationNode::loadGlobalMap(const std::string & file_name)
@@ -206,6 +221,46 @@ void SmallGicpRelocalizationNode::publishTransform()
   tf_broadcaster_->sendTransform(transform_stamped);
 }
 
+bool SmallGicpRelocalizationNode::applyMapToOdomFromRobotPose(
+  const Eigen::Isometry3d & map_to_robot_base)
+{
+  try {
+    auto transform = tf_buffer_->lookupTransform(robot_base_frame_, odom_frame_, tf2::TimePointZero);
+    Eigen::Isometry3d robot_base_to_odom = tf2::transformToEigen(transform.transform);
+    Eigen::Isometry3d map_to_odom = map_to_robot_base * robot_base_to_odom;
+
+    previous_result_t_ = result_t_ = map_to_odom;
+    return true;
+  } catch (tf2::TransformException & ex) {
+    RCLCPP_WARN_THROTTLE(
+      this->get_logger(), *this->get_clock(), 5000,
+      "Could not align configured initial pose with TF %s <- %s: %s", robot_base_frame_.c_str(),
+      odom_frame_.c_str(), ex.what());
+    return false;
+  }
+}
+
+void SmallGicpRelocalizationNode::applyConfiguredInitialPose()
+{
+  if (configured_initial_pose_applied_) {
+    return;
+  }
+
+  Eigen::Isometry3d map_to_robot_base = Eigen::Isometry3d::Identity();
+  map_to_robot_base.translation() << initial_pose_x_, initial_pose_y_, 0.0;
+  map_to_robot_base.linear() =
+    (Eigen::AngleAxisd(initial_pose_yaw_, Eigen::Vector3d::UnitZ())).toRotationMatrix();
+
+  if (applyMapToOdomFromRobotPose(map_to_robot_base)) {
+    configured_initial_pose_applied_ = true;
+    initial_pose_timer_->cancel();
+    RCLCPP_INFO(
+      this->get_logger(),
+      "Applied configured initial robot pose in map frame: [x: %.3f, y: %.3f, yaw: %.3f]",
+      initial_pose_x_, initial_pose_y_, initial_pose_yaw_);
+  }
+}
+
 void SmallGicpRelocalizationNode::initialPoseCallback(
   const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg)
 {
@@ -221,17 +276,14 @@ void SmallGicpRelocalizationNode::initialPoseCallback(
                                  msg->pose.pose.orientation.y, msg->pose.pose.orientation.z)
                                  .toRotationMatrix();
 
-  try {
-    auto transform =
-      tf_buffer_->lookupTransform(robot_base_frame_, current_scan_frame_id_, tf2::TimePointZero);
-    Eigen::Isometry3d robot_base_to_odom = tf2::transformToEigen(transform.transform);
-    Eigen::Isometry3d map_to_odom = map_to_robot_base * robot_base_to_odom;
-
-    previous_result_t_ = result_t_ = map_to_odom;
-  } catch (tf2::TransformException & ex) {
+  if (applyMapToOdomFromRobotPose(map_to_robot_base)) {
+    configured_initial_pose_applied_ = true;
+    if (initial_pose_timer_) {
+      initial_pose_timer_->cancel();
+    }
+  } else {
     RCLCPP_WARN(
-      this->get_logger(), "Could not transform initial pose from %s to %s: %s",
-      robot_base_frame_.c_str(), current_scan_frame_id_.c_str(), ex.what());
+      this->get_logger(), "Failed to apply initial pose message immediately; please republish if needed.");
   }
 }
 
